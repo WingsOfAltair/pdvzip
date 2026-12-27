@@ -1,92 +1,79 @@
-#include "pdvzip.h"
-
-#include <print>
+#include "cli.h"
+#include "version.h"
+#include "text_utils.h"
 
 void displayInfo() {
-	std::print(R"(
-PNG Data Vehicle ZIP/JAR Edition (PDVZIP v4.7).
-Created by Nicholas Cleasby (@CleasbyCode) 6/08/2022.
+	writeStdout("\nPNG Data Vehicle ZIP/JAR Edition (PDVZIP v");
+	writeStdout(PDVZIP_VERSION);
+	writeStdout(").\n"
+		R"(Created by Nicholas Cleasby (@CleasbyCode) 6/08/2022.
 
-Use PDVZIP to embed a ZIP/JAR file within a PNG image,
-to create a tweetable and "executable" PNG-ZIP/JAR polyglot file.
+Combine a PNG cover with a ZIP or JAR archive. The CLI writes a new file
+in the current directory and reports its name and size in bytes.
 
-The supported hosting sites will retain the embedded archive within the PNG image.
+Security warning:
 
-PNG image size limits are platform dependant:
+pdvzip images can contain executable software. Running a polyglot grants its
+embedded program access to your account and files with your current permissions.
+Only run files you created from trusted inputs or verified with a trusted source.
+Extract and inspect unfamiliar archives without launching their contents.
+Listing entries does not verify the separate launcher or authenticate the file.
 
-X/Twitter (5MB), Flickr (200MB), Imgbb (32MB), PostImage (32MB), ImgPile (8MB).
+Inspect without running
+  From a Linux terminal: unzip -l pzip_55183.png
+  With the JDK:          jar tf pjar_19662.png
+  On Windows, open a copy with a .zip extension in an archive viewer.
 
-Once the ZIP file has been embedded within a PNG image, it can be shared on your chosen
-hosting site or 'executed' whenever you want to access the embedded file(s).
+Cover image
+  Use a .png file up to 4 MiB. Each dimension must be 68 to 4,096 pixels.
+  Indexed PNG accepts 1, 2, 4 or 8 bits per pixel. RGB and RGBA require
+  8 bits per channel. Native greyscale and 16-bit channels are unsupported.
+  RGB/RGBA with up to 256 distinct colours converts to indexed colour.
+  Images that remain truecolour must be at most 900 x 900 pixels.
+  Processing may remove metadata, change the palette or shrink the image.
+  APNG covers retain only the default image. Apply EXIF orientation to
+  the pixels first if needed. The CLI warns when either change applies.
+  Keep the original cover. A previous output cannot serve as a new cover.
 
-pdvzip (Linux) will attempt to automatically set executable permissions on newly created polyglot image files.
-You will need to manually set executable permissions using chmod on these polyglot images downloaded from hosting sites.
+Archive
+  Use a non-empty .zip or .jar up to 2 GiB minus one byte, with at most
+  2 GiB of uncompressed data in total. Use Stored or DEFLATE entries
+  requiring ZIP 2.0 or earlier. Archive comments may be up to 16,345 bytes.
+  Stored entries need final CRC and sizes in their local headers. Use
+  DEFLATE when writing to a stream that cannot seek back to update them.
+  The PNG trailer adds 16 binary bytes to the archive comment. Java and
+  other text readers may report a changed or missing comment.
+  Encryption, ZIP64, multi-disk archives, links and special files are rejected.
+  Use ASCII names or UTF-8 names with the ZIP UTF-8 flag. Avoid absolute
+  paths, parent traversal, Windows device names and case-insensitive conflicts.
 
-From a Linux terminal: ./pzip_image.png (chmod +x pzip_image.png, if required).
-From a Windows terminal: First, rename the '.png' file extension to '.cmd', then .\pzip_image.cmd
+  ZIP: The first local entry selects the launcher. Its full path must be
+  ASCII and at least four characters long. An extensionless first file is
+  treated as a Linux executable. A directory entry opens the folder.
+  JAR: Include META-INF/MANIFEST.MF. Running with java -jar also requires
+  a valid Main-Class entry and a compatible Java runtime.
 
-For common video/audio files, Linux uses the media player vlc or mpv. Windows uses the set default media player.
-PDF, Linux uses either evince or firefox. Windows uses the set default PDF viewer.
-Python, Linux & Windows use python3 to run these programs.
-PowerShell, Linux uses pwsh command (if PowerShell is installed).
-Depending on the installed version of PowerShell, Windows uses either pwsh.exe or powershell.exe, to run these scripts.
-Folder, Linux uses xdg-open, Windows uses the default shell file association to open zipped folders.
+  Optional arguments are visible in the output. Never include secrets.
+  Each prompt accepts up to 1,024 bytes. Windows arguments must be ASCII.
+  The entire iCCP data field, including both sets of arguments, must fit
+  within 2,500 bytes.
 
-For any other media type/file extension, Linux & Windows will rely on the operating system's method or set default application for those files.
+Opening a trusted file
+  Linux: The launcher supports sh (including dash) and Bash. Direct execution
+  requires execute permission. Invoking the interpreter only requires read
+  access to the image. ZIP extraction needs Info-ZIP unzip with -V support.
+  Windows: The ZIP launcher uses tar.exe. See the README for .cmd handling.
+  Run Windows .cmd polyglots from a clean directory, not a shared Downloads
+  folder, because cmd.exe reads the PNG header line before the launcher runs.
+  ZIP launchers create a new folder in the current working directory and
+  normally move the image into it. An existing folder stops extraction.
+  JAR: Running java -jar directly ignores the launcher's embedded arguments.
 
-PNG Image Requirements for Arbitrary Data Preservation
-
-PNG file size (image + embedded content) must not exceed the hosting site's size limits.
-The site will either refuse to upload your image or it will convert your image to jpg, such as X/Twitter.
-
-Dimensions:
-
-The following dimension size limits are specific to pdvzip and not necessarily the exact hosting site's size limits.
-
-PNG-32/24 (Truecolor)
-
-Image dimensions can be set between a minimum of 68x68 and a maximum of 900x900.
-These dimension size limits are for compatibility reasons, allowing it to work with all the above listed platforms.
-
-Note: Images that are created & saved within your image editor as PNG-32/24 that are either
-black & white/grayscale, images with 256 colours or less, will be converted by X/Twitter to
-PNG-8 and you will lose the embedded content. If you want to use a simple "single" colour PNG-32/24 image,
-then fill an area with a gradient colour instead of a single solid colour.
-X/Twitter should then keep the image as PNG-32/24.
-
-PNG-8 (Indexed-colour)
-
-Image dimensions can be set between a minimum of 68x68 and a maximum of 4096x4096.
-
-PNG Chunks:
-
-For example, with X/Twitter, you can overfill the following PNG chunks with arbitrary data,
-in which the platform will preserve as long as you keep within the image dimension & file size limits.
-
-Other platforms may differ in what chunks they preserve and which you can overfill.
-
-bKGD, cHRM, gAMA, hIST,
-iCCP, (Only 10KB max. with X/Twitter).
-IDAT, (Use as last IDAT chunk, after the final image IDAT chunk).
-PLTE, (Use only with PNG-32 & PNG-24 for arbitrary data).
-pHYs, sBIT, sPLT, sRGB,
-tRNS. (PNG-32 only).
-
-This program uses the iCCP (extraction script) and IDAT (zip file) chunk names for storing arbitrary data.
-
-ZIP File Size & Other Information
-
-To work out the maximum ZIP file size, start with the hosting site's size limit,
-minus your PNG image size, minus 1500 bytes (extraction script size).
-
-X/Twitter example: (5MB Image Limit) 5,242,880 - (image size 307,200 + extraction script size 1500) = 4,934,180 bytes available for your ZIP file.
-
-Make sure ZIP file is a standard ZIP archive, compatible with Linux unzip & Windows Explorer.
-Do not include other .zip files within the main ZIP archive. (.rar files are ok).
-Do not include other pdvzip created PNG image files within the main ZIP archive, as they are essentially .zip files.
-Use file extensions for your media file within the ZIP archive: my_doc.pdf, my_video.mp4, my_program.py, etc.
-A file without an extension will be treated as a Linux executable.
-Paint.net application is recommended for easily creating compatible PNG image files.
-
-	)");
+Sharing
+  Output bytes = processed PNG bytes + archive bytes + iCCP data bytes + 24.
+  Allow up to 2,524 bytes beyond the processed PNG and archive sizes.
+  Check the actual output size against the host's current upload limit.
+  Image editors and hosting services may discard the archive or launcher.
+  Some PNG readers reject the unconventional use of iCCP and IDAT.
+)");
 }

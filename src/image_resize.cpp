@@ -1,23 +1,18 @@
 #include "image_processing_internal.h"
 
 #include <algorithm>
-#include <cmath>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
-
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <immintrin.h>
-#define PDVZIP_HAS_X86_SIMD 1
-#else
-#define PDVZIP_HAS_X86_SIMD 0
-#endif
 
 namespace {
 
 struct ResizeAxisSample {
 	unsigned lower{};
 	unsigned upper{};
-	unsigned nearest{};
 	float lower_weight{};
 	float upper_weight{};
 };
@@ -40,7 +35,6 @@ struct ResizeAxisSample {
 		samples[i] = ResizeAxisSample{
 			.lower = lower,
 			.upper = std::min(lower + 1, source_size - 1),
-			.nearest = static_cast<unsigned>(std::round(source_position)),
 			.lower_weight = 1.0f - upper_weight,
 			.upper_weight = upper_weight
 		};
@@ -49,199 +43,265 @@ struct ResizeAxisSample {
 	return samples;
 }
 
-template <unsigned Channels>
-inline void interpolatePixelScalar(
-	Byte* destination,
-	const Byte* top_left,
-	const Byte* top_right,
-	const Byte* bottom_left,
-	const Byte* bottom_right,
-	float top_left_weight,
-	float top_right_weight,
-	float bottom_left_weight,
-	float bottom_right_weight
-) {
-	for (unsigned channel = 0; channel < Channels; ++channel) {
-		const float value =
-			top_left_weight * static_cast<float>(top_left[channel]) +
-			top_right_weight * static_cast<float>(top_right[channel]) +
-			bottom_left_weight * static_cast<float>(bottom_left[channel]) +
-			bottom_right_weight * static_cast<float>(bottom_right[channel]);
-		destination[channel] = static_cast<Byte>(std::clamp(std::round(value), 0.0f, 255.0f));
-	}
-}
+// Horizontally resampled scanline stored as 4 floats per destination pixel:
+// [R, G, B, 0] for RGB, or premultiplied [R*A, G*A, B*A, A] for RGBA so the
+// subsequent vertical pass is algebraically identical to 2D alpha-weighted
+// bilinear filtering while filtering each source row at most once.
+struct CachedHorizontalRow {
+	unsigned source_y{std::numeric_limits<unsigned>::max()};
+	bool all_opaque{true};
+	std::unique_ptr<float[]> data{};
+};
 
-#if PDVZIP_HAS_X86_SIMD
-template <unsigned Channels>
-[[nodiscard]] inline __m128 loadPixelAsFloat(const Byte* source) {
-	if constexpr (Channels == 4) {
-		return _mm_setr_ps(
-			static_cast<float>(source[0]),
-			static_cast<float>(source[1]),
-			static_cast<float>(source[2]),
-			static_cast<float>(source[3]));
-	} else {
-		return _mm_setr_ps(
-			static_cast<float>(source[0]),
-			static_cast<float>(source[1]),
-			static_cast<float>(source[2]),
-			0.0f);
-	}
+// Bit-exact match for std::clamp(std::round(value), 0.0f, 255.0f) across every
+// representable IEEE-754 float without invoking libm roundf@PLT (widening to
+// double avoids the single 0.49999997f + 0.5f == 1.0f float-rounding edge case).
+[[nodiscard]] inline Byte roundClampedByte(float value) noexcept {
+	return static_cast<Byte>(static_cast<double>(std::clamp(value, 0.0f, 255.0f)) + 0.5);
 }
 
 template <unsigned Channels>
-inline void storeRoundedPixel(Byte* destination, __m128 value) {
-	const __m128 clamped = _mm_min_ps(_mm_max_ps(value, _mm_setzero_ps()), _mm_set1_ps(255.0f));
-	const __m128 biased = _mm_add_ps(clamped, _mm_set1_ps(0.5f));
-	const __m128i rounded = _mm_cvttps_epi32(biased);
-
-	alignas(16) int components[4]{};
-	_mm_storeu_si128(reinterpret_cast<__m128i*>(components), rounded);
-
-	for (unsigned channel = 0; channel < Channels; ++channel) {
-		destination[channel] = static_cast<Byte>(components[channel]);
-	}
-}
-
-template <unsigned Channels>
-inline void interpolatePixelSimd(
-	Byte* destination,
-	const Byte* top_left,
-	const Byte* top_right,
-	const Byte* bottom_left,
-	const Byte* bottom_right,
-	float top_left_weight,
-	float top_right_weight,
-	float bottom_left_weight,
-	float bottom_right_weight
-) {
-	const __m128 sum = _mm_add_ps(
-		_mm_add_ps(
-			_mm_mul_ps(loadPixelAsFloat<Channels>(top_left), _mm_set1_ps(top_left_weight)),
-			_mm_mul_ps(loadPixelAsFloat<Channels>(top_right), _mm_set1_ps(top_right_weight))),
-		_mm_add_ps(
-			_mm_mul_ps(loadPixelAsFloat<Channels>(bottom_left), _mm_set1_ps(bottom_left_weight)),
-			_mm_mul_ps(loadPixelAsFloat<Channels>(bottom_right), _mm_set1_ps(bottom_right_weight))));
-
-	storeRoundedPixel<Channels>(destination, sum);
-}
-#endif
-
-template <unsigned Channels>
-inline void interpolatePixel(
-	Byte* destination,
-	const Byte* top_left,
-	const Byte* top_right,
-	const Byte* bottom_left,
-	const Byte* bottom_right,
-	float top_left_weight,
-	float top_right_weight,
-	float bottom_left_weight,
-	float bottom_right_weight
-) {
-#if PDVZIP_HAS_X86_SIMD
-	interpolatePixelSimd<Channels>(
-		destination,
-		top_left,
-		top_right,
-		bottom_left,
-		bottom_right,
-		top_left_weight,
-		top_right_weight,
-		bottom_left_weight,
-		bottom_right_weight);
-#else
-	interpolatePixelScalar<Channels>(
-		destination,
-		top_left,
-		top_right,
-		bottom_left,
-		bottom_right,
-		top_left_weight,
-		top_right_weight,
-		bottom_left_weight,
-		bottom_right_weight);
-#endif
-}
-
-void resizePaletteImage(
-	vBytes& resized,
-	const vBytes& pixels,
+void computeHorizontalRow(
+	CachedHorizontalRow& out,
+	std::span<const Byte> pixels,
 	unsigned width,
-	unsigned new_width,
-	unsigned new_height,
-	const std::vector<ResizeAxisSample>& x_samples,
-	const std::vector<ResizeAxisSample>& y_samples
-) {
-	for (unsigned y = 0; y < new_height; ++y) {
-		const std::size_t source_row = static_cast<std::size_t>(y_samples[y].nearest) * width;
-		Byte* const destination_row = resized.data() + static_cast<std::size_t>(y) * new_width;
+	unsigned source_y,
+	const std::vector<ResizeAxisSample>& x_samples
+) noexcept {
+	const std::size_t source_row_stride = static_cast<std::size_t>(width) * Channels;
+	const Byte* const source_row = pixels.data() + static_cast<std::size_t>(source_y) * source_row_stride;
+	float* const dst = out.data.get();
+	const unsigned new_width = static_cast<unsigned>(x_samples.size());
 
-		for (unsigned x = 0; x < new_width; ++x) {
-			destination_row[x] = pixels[source_row + x_samples[x].nearest];
+	out.source_y = source_y;
+	unsigned alpha_and = 0xFFU;
+
+	for (unsigned x = 0; x < new_width; ++x) {
+		const ResizeAxisSample& x_sample = x_samples[x];
+		const Byte* const left_px = source_row + static_cast<std::size_t>(x_sample.lower) * Channels;
+		const Byte* const right_px = source_row + static_cast<std::size_t>(x_sample.upper) * Channels;
+		float* const slot = dst + static_cast<std::size_t>(x) * 4;
+
+		if constexpr (Channels == 4) {
+			alpha_and &= static_cast<unsigned>(left_px[3]) & static_cast<unsigned>(right_px[3]);
+			const float lw = x_sample.lower_weight * static_cast<float>(left_px[3]);
+			const float rw = x_sample.upper_weight * static_cast<float>(right_px[3]);
+			slot[0] = lw * static_cast<float>(left_px[0]) + rw * static_cast<float>(right_px[0]);
+			slot[1] = lw * static_cast<float>(left_px[1]) + rw * static_cast<float>(right_px[1]);
+			slot[2] = lw * static_cast<float>(left_px[2]) + rw * static_cast<float>(right_px[2]);
+			slot[3] = lw + rw;
+		} else {
+			slot[0] = x_sample.lower_weight * static_cast<float>(left_px[0])
+				+ x_sample.upper_weight * static_cast<float>(right_px[0]);
+			slot[1] = x_sample.lower_weight * static_cast<float>(left_px[1])
+				+ x_sample.upper_weight * static_cast<float>(right_px[1]);
+			slot[2] = x_sample.lower_weight * static_cast<float>(left_px[2])
+				+ x_sample.upper_weight * static_cast<float>(right_px[2]);
+			slot[3] = 0.0f;
 		}
 	}
+	out.all_opaque = (Channels != 4) || (alpha_and == 0xFFU);
 }
 
 template <unsigned Channels>
+void blendVerticalRow(
+	Byte* destination_row,
+	const CachedHorizontalRow& top,
+	const CachedHorizontalRow& bottom,
+	unsigned new_width,
+	float top_weight,
+	float bottom_weight
+) noexcept {
+	constexpr float INV_255 = 1.0f / 255.0f;
+	const float* const top_data = top.data.get();
+	const float* const bottom_data = bottom.data.get();
+
+	if constexpr (Channels == 3) {
+		for (unsigned x = 0; x < new_width; ++x) {
+			for (unsigned c = 0; c < 3; ++c) {
+				const std::size_t at = static_cast<std::size_t>(x) * 4 + c;
+				destination_row[static_cast<std::size_t>(x) * 3 + c] = roundClampedByte(
+					top_weight * top_data[at] + bottom_weight * bottom_data[at]);
+			}
+		}
+		return;
+	}
+	if (Channels == 4 && top.all_opaque && bottom.all_opaque) {
+		for (unsigned x = 0; x < new_width; ++x) {
+			const std::size_t offset = static_cast<std::size_t>(x) * 4;
+			for (unsigned c = 0; c < 3; ++c) {
+				destination_row[offset + c] = roundClampedByte(
+					(top_weight * top_data[offset + c] + bottom_weight * bottom_data[offset + c]) * INV_255);
+			}
+			destination_row[offset + 3] = Byte{255};
+		}
+		return;
+	}
+	for (unsigned x = 0; x < new_width; ++x) {
+		const std::size_t offset = static_cast<std::size_t>(x) * 4;
+		const auto blend = [&](unsigned c) {
+			return top_weight * top_data[offset + c] + bottom_weight * bottom_data[offset + c];
+		};
+		const float r = blend(0), g = blend(1), b = blend(2), a = blend(3);
+
+		Byte* const dst = destination_row + offset;
+		if (a < 0.5f) {
+			std::fill_n(dst, 4, Byte{0});
+			continue;
+		}
+		const float inv_alpha = 1.0f / a;
+		dst[0] = roundClampedByte(r * inv_alpha);
+		dst[1] = roundClampedByte(g * inv_alpha);
+		dst[2] = roundClampedByte(b * inv_alpha);
+		dst[3] = roundClampedByte(a);
+	}
+}
+
+// Exact half-up pixel-centre rounding: floor((i + 0.5) * source / target),
+// matching std::round((i + 0.5) * ratio - 0.5) without pulling in libm.
+[[nodiscard]] std::vector<unsigned> nearestCoordinates(unsigned source, unsigned target) {
+	std::vector<unsigned> result(target);
+	const std::uint64_t denom = 2ULL * target;
+	for (unsigned i = 0; i < target; ++i) {
+		result[i] = static_cast<unsigned>(
+			((2ULL * i + 1ULL) * static_cast<std::uint64_t>(source)) / denom);
+	}
+	return result;
+}
+
+// LodePNG raw rows share bytes. Carry a partial byte across row boundaries
+// and zero only the unused low bits of the last byte. Keep duplicate indices.
+template<unsigned Depth>
+void resizePackedIndices(Byte* dst, const Byte* src, unsigned width,
+	std::span<const unsigned> xs, std::span<const unsigned> ys) {
+	constexpr unsigned per_byte = 8 / Depth;
+	constexpr unsigned mask = (1u << Depth) - 1;
+	unsigned pending = 0;
+	unsigned bits = 0;
+	for (unsigned y : ys) {
+		const std::size_t row = static_cast<std::size_t>(y) * width;
+		for (unsigned x : xs) {
+			const std::size_t pixel = row + x;
+			const unsigned shift = 8 - Depth - static_cast<unsigned>(pixel % per_byte) * Depth;
+			const unsigned index = (src[pixel / per_byte] >> shift) & mask;
+			pending = (pending << Depth) | index;
+			bits += Depth;
+			if (bits == 8) {
+				*dst++ = static_cast<Byte>(pending);
+				pending = bits = 0;
+			}
+		}
+	}
+	if (bits) *dst = static_cast<Byte>(pending << (8 - bits));
+}
+
+[[nodiscard]] ByteBuffer resizePaletteImage(std::span<const Byte> source, unsigned width,
+	unsigned height, unsigned new_width, unsigned new_height, unsigned depth) {
+	const auto ys = nearestCoordinates(height, new_height);
+	const std::size_t count = checkedMultiply(new_width, new_height, "Image Error: Resized image dimensions overflow.");
+	const auto bits = checkedMultiply(count, depth, "Image Error: Packed image size overflow.");
+	ByteBuffer output(bits / 8 + (bits % 8 != 0));
+	// When only the height changes and each packed row starts on a byte boundary,
+	// copy full rows directly instead of unpacking and repacking every bit.
+	if (width == new_width && (static_cast<std::size_t>(width) * depth) % 8 == 0) {
+		const std::size_t row_bytes = (static_cast<std::size_t>(width) * depth) / 8;
+		Byte* dst = output.data();
+		for (unsigned y : ys) {
+			std::memcpy(dst, source.data() + static_cast<std::size_t>(y) * row_bytes, row_bytes);
+			dst += row_bytes;
+		}
+		return output;
+	}
+
+	const auto xs = nearestCoordinates(width, new_width);
+	// A small width reduction removes isolated columns. Each missing
+	// column can start at most one new run. Keep the gather loop for
+	// fragmented rows where many tiny memcpy calls would cost more.
+	if (depth == 8 && width - new_width + 1 <= new_width / 8) {
+		struct Run { unsigned start, length; };
+		std::vector<Run> runs;
+		runs.reserve(width - new_width + 1);
+		for (unsigned x : xs) {
+			if (!runs.empty() && x == runs.back().start + runs.back().length) {
+				++runs.back().length;
+			} else {
+				runs.push_back({x, 1});
+			}
+		}
+		Byte* dst = output.data();
+		for (unsigned y : ys) {
+			const Byte* row = source.data() + static_cast<std::size_t>(y) * width;
+			for (const auto& run : runs) {
+				std::memcpy(dst, row + run.start, run.length);
+				dst += run.length;
+			}
+		}
+		return output;
+	}
+	switch (depth) {
+		case 1: resizePackedIndices<1>(output.data(), source.data(), width, xs, ys); break;
+		case 2: resizePackedIndices<2>(output.data(), source.data(), width, xs, ys); break;
+		case 4: resizePackedIndices<4>(output.data(), source.data(), width, xs, ys); break;
+		case 8: resizePackedIndices<8>(output.data(), source.data(), width, xs, ys); break;
+		default: throw std::runtime_error("Image Error: Unsupported palette bit depth.");
+	}
+	return output;
+}
+
+// Separable 2-pass truecolor bilinear resampler using a 2-row horizontal cache
+// so each source scanline is horizontally filtered at most once. IHDR Linux
+// safety depends only on dimensions/bit-depth/color-type, never pixel values.
+template <unsigned Channels>
 void resizeTruecolorImage(
-	vBytes& resized,
-	const vBytes& pixels,
+	std::span<Byte> resized,
+	std::span<const Byte> pixels,
 	unsigned width,
 	unsigned new_width,
 	unsigned new_height,
 	const std::vector<ResizeAxisSample>& x_samples,
 	const std::vector<ResizeAxisSample>& y_samples
 ) {
-	const std::size_t source_row_stride = static_cast<std::size_t>(width) * Channels;
 	const std::size_t destination_row_stride = static_cast<std::size_t>(new_width) * Channels;
+	const std::size_t row_floats = static_cast<std::size_t>(new_width) * 4;
+
+	std::array<CachedHorizontalRow, 2> row_cache{{
+		{ .data = std::make_unique_for_overwrite<float[]>(row_floats) },
+		{ .data = std::make_unique_for_overwrite<float[]>(row_floats) }
+	}};
+
+	auto ensureRow = [&](unsigned target_y, unsigned keep_y) -> const CachedHorizontalRow& {
+		if (row_cache[0].source_y == target_y) {
+			return row_cache[0];
+		}
+		if (row_cache[1].source_y == target_y) {
+			return row_cache[1];
+		}
+		CachedHorizontalRow& slot = (row_cache[0].source_y == keep_y) ? row_cache[1] : row_cache[0];
+		computeHorizontalRow<Channels>(slot, pixels, width, target_y, x_samples);
+		return slot;
+	};
 
 	for (unsigned y = 0; y < new_height; ++y) {
 		const ResizeAxisSample& y_sample = y_samples[y];
-		const Byte* const top_row = pixels.data() + static_cast<std::size_t>(y_sample.lower) * source_row_stride;
-		const Byte* const bottom_row = pixels.data() + static_cast<std::size_t>(y_sample.upper) * source_row_stride;
 		Byte* const destination_row = resized.data() + static_cast<std::size_t>(y) * destination_row_stride;
 
-		for (unsigned x = 0; x < new_width; ++x) {
-			const ResizeAxisSample& x_sample = x_samples[x];
-			const std::size_t left_offset = static_cast<std::size_t>(x_sample.lower) * Channels;
-			const std::size_t right_offset = static_cast<std::size_t>(x_sample.upper) * Channels;
-
-			const float top_left_weight = x_sample.lower_weight * y_sample.lower_weight;
-			const float top_right_weight = x_sample.upper_weight * y_sample.lower_weight;
-			const float bottom_left_weight = x_sample.lower_weight * y_sample.upper_weight;
-			const float bottom_right_weight = x_sample.upper_weight * y_sample.upper_weight;
-
-			interpolatePixel<Channels>(
-				destination_row + static_cast<std::size_t>(x) * Channels,
-				top_row + left_offset,
-				top_row + right_offset,
-				bottom_row + left_offset,
-				bottom_row + right_offset,
-				top_left_weight,
-				top_right_weight,
-				bottom_left_weight,
-				bottom_right_weight);
+		if (y_sample.upper_weight == 0.0f || y_sample.lower == y_sample.upper) {
+			const CachedHorizontalRow& top = ensureRow(y_sample.lower, y_sample.lower);
+			blendVerticalRow<Channels>(destination_row, top, top, new_width, 1.0f, 0.0f);
+		} else {
+			const CachedHorizontalRow& top = ensureRow(y_sample.lower, y_sample.upper);
+			const CachedHorizontalRow& bottom = ensureRow(y_sample.upper, y_sample.lower);
+			blendVerticalRow<Channels>(
+				destination_row, top, bottom, new_width,
+				y_sample.lower_weight, y_sample.upper_weight);
 		}
 	}
 }
 
-void decodePreservingColorType(
-	const vBytes& image_file_vec,
-	vBytes& pixels,
-	unsigned& width,
-	unsigned& height,
-	lodepng::State& decode_state) {
-
-	decode_state.decoder.color_convert = 0;
-	const unsigned error = lodepng::decode(pixels, width, height, decode_state, image_file_vec);
-	image_processing_internal::throwLodepngError("LodePNG decode error", error);
-}
-
 void validateResizeTarget(unsigned new_width, unsigned new_height, unsigned width, unsigned height) {
-	constexpr unsigned MIN_DIMENSION = 68;
+	using image_processing_internal::MIN_IMAGE_DIMENSION;
 
-	if (new_width < MIN_DIMENSION || new_height < MIN_DIMENSION) {
+	if (new_width < MIN_IMAGE_DIMENSION || new_height < MIN_IMAGE_DIMENSION) {
 		throw std::runtime_error("Image Error: Resize target dimensions are below the minimum.");
 	}
 	if (new_width > width || new_height > height) {
@@ -249,44 +309,7 @@ void validateResizeTarget(unsigned new_width, unsigned new_height, unsigned widt
 	}
 }
 
-void validateDecodedResizeFormat(bool is_palette, unsigned channels, unsigned bitdepth) {
-	if (channels == 0) {
-		throw std::runtime_error("Image Error: Decoded image reports 0 channels.");
-	}
-	if (!is_palette && bitdepth != 8) {
-		throw std::runtime_error("Image Error: Only 8-bit truecolor/grayscale PNGs are supported.");
-	}
-	if (!is_palette && channels != 3 && channels != 4) {
-		throw std::runtime_error("Image Error: Resize only supports RGB/RGBA truecolor PNGs.");
-	}
-}
-
-void redecodeSubBytePalette(
-	const vBytes& image_file_vec,
-	const lodepng::State& decode_state,
-	vBytes& pixels,
-	unsigned& width,
-	unsigned& height) {
-
-	lodepng::State redecode_state;
-	redecode_state.decoder.color_convert = 1;
-	redecode_state.info_raw.colortype = LCT_PALETTE;
-	redecode_state.info_raw.bitdepth = 8;
-
-	// Copy the palette into info_raw so lodepng can convert.
-	const auto& src_color = decode_state.info_png.color;
-	image_processing_internal::copyPalette(src_color.palette, src_color.palettesize, redecode_state.info_raw);
-
-	pixels.clear();
-	const unsigned error = lodepng::decode(pixels, width, height, redecode_state, image_file_vec);
-	image_processing_internal::throwLodepngError("LodePNG re-decode error", error);
-}
-
-[[nodiscard]] std::size_t bytesPerPixel(bool is_palette, unsigned channels) {
-	return is_palette ? 1 : channels;
-}
-
-void validateSourceBufferSize(const vBytes& pixels, unsigned width, unsigned height, std::size_t bytes_per_pixel) {
+void validateSourceBufferSize(std::span<const Byte> pixels, unsigned width, unsigned height, std::size_t bytes_per_pixel) {
 	const std::size_t source_pixel_count = checkedMultiply(
 		static_cast<std::size_t>(width),
 		static_cast<std::size_t>(height),
@@ -300,112 +323,112 @@ void validateSourceBufferSize(const vBytes& pixels, unsigned width, unsigned hei
 	}
 }
 
-[[nodiscard]] vBytes makeResizedPixelBuffer(unsigned new_width, unsigned new_height, std::size_t bytes_per_pixel) {
+[[nodiscard]] ByteBuffer makeResizedPixelBuffer(unsigned new_width, unsigned new_height, std::size_t bytes_per_pixel) {
 	const std::size_t resized_pixel_count = checkedMultiply(
 		static_cast<std::size_t>(new_width),
 		static_cast<std::size_t>(new_height),
 		"Image Error: Resized image dimensions overflow.");
-	return vBytes(checkedMultiply(
+	return ByteBuffer(checkedMultiply(
 		resized_pixel_count,
 		bytes_per_pixel,
 		"Image Error: Resized image buffer size overflow."));
 }
 
-void resizePixels(
-	vBytes& resized,
-	const vBytes& pixels,
-	unsigned width,
-	unsigned new_width,
-	unsigned new_height,
-	bool is_palette,
-	unsigned channels,
-	const std::vector<ResizeAxisSample>& x_samples,
-	const std::vector<ResizeAxisSample>& y_samples) {
-
-	if (is_palette) {
-		resizePaletteImage(resized, pixels, width, new_width, new_height, x_samples, y_samples);
-	} else if (channels == 4) {
-		resizeTruecolorImage<4>(resized, pixels, width, new_width, new_height, x_samples, y_samples);
-	} else {
-		resizeTruecolorImage<3>(resized, pixels, width, new_width, new_height, x_samples, y_samples);
-	}
-}
-
-[[nodiscard]] lodepng::State makeEncodeState(
+void initEncodeState(
+	LodePNGState& encode_state,
 	const LodePNGColorMode& png_color,
-	bool is_palette,
-	unsigned decoded_bitdepth) {
+	bool is_palette) {
 
-	lodepng::State encode_state;
+	image_processing_internal::useSystemZlib(encode_state);
+	if (!is_palette) {
+		image_processing_internal::useTruecolorDeflate(encode_state);
+	}
 
-	// For sub-byte palettes we decoded to 8-bit, so encode as 8-bit palette.
-	const unsigned encode_bitdepth = (is_palette && decoded_bitdepth < 8) ? 8 : png_color.bitdepth;
-
-	encode_state.info_raw.colortype = png_color.colortype;
-	encode_state.info_raw.bitdepth = encode_bitdepth;
-	encode_state.info_png.color.colortype = png_color.colortype;
-	encode_state.info_png.color.bitdepth = encode_bitdepth;
-	encode_state.encoder.auto_convert = 0;
+	// A color key cannot represent the partial coverage created by filtering.
+	const auto output_color_type = png_color.colortype == LCT_RGB && png_color.key_defined
+		? LCT_RGBA : png_color.colortype;
+	encode_state.info_png.color.colortype = output_color_type;
+	encode_state.info_png.color.bitdepth = png_color.bitdepth;
 
 	if (is_palette) {
 		image_processing_internal::copyPalette(png_color.palette, png_color.palettesize, encode_state.info_png.color);
-		image_processing_internal::copyPalette(png_color.palette, png_color.palettesize, encode_state.info_raw);
 	}
+}
 
-	return encode_state;
+// RGB with a transparent color key to RGBA.
+void expandColorKey(std::span<Byte> dst, std::span<const Byte> src, const LodePNGColorMode& color) {
+	const Byte* s = src.data();
+	for (std::size_t i = 0; i < dst.size(); i += 4, s += 3) {
+		dst[i] = s[0];
+		dst[i + 1] = s[1];
+		dst[i + 2] = s[2];
+		dst[i + 3] = (s[0] == color.key_r && s[1] == color.key_g && s[2] == color.key_b) ? Byte{0} : Byte{255};
+	}
 }
 
 }  // namespace
 
 namespace image_processing_internal {
 
-void resizeImage(vBytes& image_file_vec, unsigned new_width, unsigned new_height) {
-	lodepng::State decode_state;
-	vBytes pixels;
-	unsigned width = 0;
-	unsigned height = 0;
-	decodePreservingColorType(image_file_vec, pixels, width, height, decode_state);
+void resizeDecodedImage(
+	vBytes& image_file_vec,
+	std::span<const Byte> pixels,
+	unsigned width,
+	unsigned height,
+	const LodePNGColorMode& color,
+	unsigned new_width,
+	unsigned new_height,
+	PixelReleaseHook release_source) {
 
 	validateResizeTarget(new_width, new_height, width, height);
-	if (new_width == width && new_height == height) {
-		// Nothing to resample — keep the current encoding untouched.
-		return;
+
+	const bool is_palette = color.colortype == LCT_PALETTE;
+	unsigned channels = lodepng_get_channels(&color);
+
+	const bool same_dimensions = (new_width == width && new_height == height);
+
+	// Only an RGB color key needs a converted copy of the pixels.
+	ByteBuffer owned_pixels;
+	std::span<const Byte> source_pixels = pixels;
+	if (is_palette) {
+		(void)checkedPaletteIndexCount(source_pixels, width, height, color.bitdepth);
+	} else {
+		validateSourceBufferSize(source_pixels, width, height, channels);
 	}
 
-	const auto& raw = decode_state.info_raw;
-
-	const unsigned channels = lodepng_get_channels(&raw);
-	const unsigned bitdepth = raw.bitdepth;
-
-	const bool is_palette = (raw.colortype == LCT_PALETTE);
-	validateDecodedResizeFormat(is_palette, channels, bitdepth);
-
-	// Sub-byte palette images need conversion to 8-bit palette first; bilinear
-	// interpolation on packed palette indices would add disproportionate complexity.
-	if (is_palette && bitdepth < 8) {
-		redecodeSubBytePalette(image_file_vec, decode_state, pixels, width, height);
-		// From here on, treat as 8-bit palette (1 byte per pixel index).
+	ScopedLodePngState encode_state;
+	initEncodeState(encode_state, color, is_palette);
+	if (!is_palette && color.key_defined) {
+		channels = 4;
+		owned_pixels = makeResizedPixelBuffer(width, height, channels);
+		expandColorKey(owned_pixels, source_pixels, color);
+		source_pixels = owned_pixels;
+		release_source.release();
 	}
 
-	const std::vector<ResizeAxisSample> x_samples = buildResizeAxisSamples(width, new_width);
-	const std::vector<ResizeAxisSample> y_samples = buildResizeAxisSamples(height, new_height);
+	ByteBuffer resized;
+	const Byte* encode_input = source_pixels.data();
+	if (!same_dimensions) {
+		if (is_palette) {
+			resized = resizePaletteImage(source_pixels, width, height, new_width, new_height, color.bitdepth);
+		} else {
+			const auto x_samples = buildResizeAxisSamples(width, new_width);
+			const auto y_samples = buildResizeAxisSamples(height, new_height);
+			resized = makeResizedPixelBuffer(new_width, new_height, channels);
+			if (channels == 4) {
+				resizeTruecolorImage<4>(resized, source_pixels, width, new_width, new_height, x_samples, y_samples);
+			} else {
+				resizeTruecolorImage<3>(resized, source_pixels, width, new_width, new_height, x_samples, y_samples);
+			}
+		}
+		owned_pixels.reset();
+		release_source.release();
+		encode_input = resized.data();
+	}
 
-	// Palette images use 1 byte per pixel index; truecolor uses `channels`.
-	const std::size_t pixel_size = bytesPerPixel(is_palette, channels);
-	validateSourceBufferSize(pixels, width, height, pixel_size);
-
-	vBytes resized = makeResizedPixelBuffer(new_width, new_height, pixel_size);
-	resizePixels(resized, pixels, width, new_width, new_height, is_palette, channels, x_samples, y_samples);
-
-	// Re-encode with the same color type and palette.
-	const auto& png_color = decode_state.info_png.color;
-	lodepng::State encode_state = makeEncodeState(png_color, is_palette, bitdepth);
-
-	vBytes output;
-	unsigned error = lodepng::encode(output, resized, new_width, new_height, encode_state);
+	// Keep the source format, except RGB color keys now use an alpha channel.
+	const unsigned error = encodePngWithState(image_file_vec, encode_input, new_width, new_height, encode_state);
 	throwLodepngError("LodePNG encode error", error);
-
-	image_file_vec = std::move(output);
 }
 
 }  // namespace image_processing_internal

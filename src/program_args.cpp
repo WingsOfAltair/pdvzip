@@ -1,6 +1,6 @@
-#include "pdvzip.h"
+#include "cli.h"
+#include "text_utils.h"
 
-#include <format>
 #include <stdexcept>
 
 namespace {
@@ -10,10 +10,9 @@ namespace {
 }
 
 [[nodiscard]] std::string usageFor(std::string_view program_name) {
-	return std::format(
-		"Usage: {} <cover_image> <zip/jar>\n"
-		"       {} --info",
-		program_name, program_name);
+	return concatText(
+		"Usage: ", program_name, " <cover_image> <zip/jar>\n"
+		"       ", program_name, " --info");
 }
 
 } // anonymous namespace
@@ -30,7 +29,12 @@ ProgramArgs ProgramArgs::parse(int argc, char** argv) {
 	}
 
 	if (argc != 3) {
-		const std::string prog = fs::path(argv[0]).filename().string();
+		// argv[0] is controlled by the launching process; sanitize before it is
+		// embedded in the usage message printed to the terminal.
+		std::string prog = sanitizeForDisplay(pathBasename(argv[0]));
+		if (prog.empty()) {
+			prog = "pdvzip";
+		}
 		throw std::runtime_error(usageFor(prog));
 	}
 	if (argv[1] == nullptr || argv[2] == nullptr) {
